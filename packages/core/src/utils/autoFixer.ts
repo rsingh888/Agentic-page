@@ -150,8 +150,13 @@ export function normalizeResponse(response: any, tools?: Map<string, EBAgentTool
 
 	// fix incomplete formats
 	if (!resolvedArguments.action) {
-		log(`#5: fixing tool_call`)
+		// Last-resort fallback: the response had no usable action at all. `wait` keeps
+		// the loop alive for a retry, but it is a failure, not a decision — flag it so
+		// the agent can count it as an idle step and stop if it keeps happening,
+		// instead of silently burning the whole step budget on malformed output.
+		log(`#5: no usable action in response, falling back to wait`)
 		resolvedArguments.action = { wait: { seconds: 1 } }
+		resolvedArguments.__ebFallback = true
 	}
 
 	// pack back to standard format

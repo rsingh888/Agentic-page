@@ -81,6 +81,36 @@ export type EBAgentCoreConfig = AgentConfig & { pageController: PageController }
  *    - NOT included in LLM context
  *    - Types: thinking, executing, executed, retrying, error
  */
+/**
+ * Consecutive no-op steps tolerated before a run is stopped. Low on purpose: a
+ * page that genuinely needs waiting still gets a few steps, while a stuck loop is
+ * cut off long before `maxSteps` (60) burns 60 LLM calls doing nothing.
+ */
+const MAX_IDLE_STEPS = 4
+
+/**
+ * Whether the whole input is a greeting or pleasantry with no request attached.
+ *
+ * @remarks
+ * Deliberately narrow: it must match the *entire* string, so "hi, add this to my
+ * cart" is a real task and only a bare "hey" / "good morning" / "thanks!" is
+ * short-circuited. A false positive would swallow a genuine request, so anything
+ * carrying additional words falls through to the normal loop.
+ */
+export function isGreetingOnly(task: string): boolean {
+	const normalized = task
+		.trim()
+		.toLowerCase()
+		.replace(/[!.?,]+$/g, '')
+		.replace(/\s+/g, ' ')
+
+	if (!normalized || normalized.length > 40) return false
+
+	return /^(hi|hey|hello|yo|hiya|howdy|sup|namaste|thanks|thank you|thx|ok|okay|cool|nice|good (morning|afternoon|evening|day))( there| all| everyone| bot| agent)?$/.test(
+		normalized
+	)
+}
+
 export class EBAgentCore extends EventTarget {
 	readonly id = uid()
 	readonly config: EBAgentCoreConfig & { maxSteps: number }
@@ -150,6 +180,12 @@ export class EBAgentCore extends EventTarget {
 		 * the model saw, the validator, and the dispatcher can never disagree.
 		 */
 		toolset: new Map<string, EBAgentTool>() as Map<string, EBAgentTool>,
+		/**
+		 * Steps in a row that did nothing to the page — a `wait`, or a rejected
+		 * action the guardrails rewrote into one. Distinct from `totalWaitTime`,
+		 * which a model can reset simply by asking to wait 0 seconds.
+		 */
+		idleSteps: 0,
 	}
 
 	constructor(config: EBAgentCoreConfig) {
@@ -267,6 +303,15 @@ export class EBAgentCore extends EventTarget {
 		if (this.#status === 'running') throw new Error('A task is already running.')
 		if (!task) throw new Error('Task is required')
 
+		// A bare greeting is not a task. Running the loop for one costs a DOM pass and
+		// an LLM call per step, and the model has nothing to do but try to reply —
+		// which the `done` guardrail then blocks. Answer directly instead.
+		if (isGreetingOnly(task)) {
+			const message = "Hi! I don't have a task yet — tell me what you'd like me to do on this page."
+			this.#lastResult = { success: true, data: message, history: [] }
+			return this.#lastResult
+		}
+
 		this.task = task
 		this.taskId = uid()
 		this.image = options?.image ?? null
@@ -278,6 +323,7 @@ export class EBAgentCore extends EventTarget {
 			lastURL: '',
 			browserState: null,
 			toolset: new Map(this.tools),
+			idleSteps: 0,
 		}
 		this.capabilities.startTask(this.taskId)
 		this.#abortController = new AbortController()
@@ -428,6 +474,23 @@ export class EBAgentCore extends EventTarget {
 				}
 
 				step++
+				// A run that has done nothing but wait for several steps is not making
+				// progress and will not start: either the model is stuck, or a guardrail
+				// keeps rewriting its action into `wait`. Repeating the "don't wait any
+				// longer" observation does not break that cycle — only stopping does.
+				if (this.#states.idleSteps >= MAX_IDLE_STEPS) {
+					const message =
+						`Stopped after ${this.#states.idleSteps} consecutive steps that took no action. ` +
+						`The request may not be actionable — try stating a specific task.`
+					console.warn(chalk.yellow.bold(message))
+					this.#emitActivity({ type: 'error', message })
+					this.#emitHistoryChange({ type: 'error', message })
+					taskResult = { success: false, data: message, history: this.history }
+					this.#lastResult = taskResult
+					finalStatus = 'error'
+					break
+				}
+
 				if (step > maxSteps) {
 					const message = 'Step count exceeded maximum limit'
 					console.error(message)
@@ -539,7 +602,23 @@ export class EBAgentCore extends EventTarget {
 				// instead of relying on prompting alone, since it needs to happen
 				// before the task actually ends.
 				if (toolName === 'done' && looksNonTerminal(toolInput?.text)) {
-					if (tools.has('ask_user')) {
+					// Escape hatch. The two branches below both assume there is some other
+					// move available: ask the user, or take the action just described. When
+					// nothing has actually happened yet — the task was a greeting, or the
+					// request was never actionable — neither is true, and blocking `done`
+					// leaves the model with no legal action at all. It then alternates
+					// between a rejected `done` and a forced `wait` until maxSteps, which is
+					// the deadlock this guard was never meant to create.
+					const hasActed = this.history.some(
+						(entry) => entry.type === 'step' && !['wait', 'done'].includes(entry.action.name)
+					)
+
+					if (!hasActed) {
+						console.warn(
+							chalk.yellow.bold('Allowing non-terminal `done`: nothing actionable has happened.'),
+							toolInput?.text
+						)
+					} else if (tools.has('ask_user')) {
 						// Redirect to `ask_user`, which pauses and resumes this same task once answered.
 						console.warn(
 							chalk.yellow.bold('Rewriting non-terminal `done` call as `ask_user`:'),
@@ -650,8 +729,10 @@ export class EBAgentCore extends EventTarget {
 				// counting wait time
 				if (toolName === 'wait') {
 					this.#states.totalWaitTime += toolInput?.seconds || 0
+					this.#states.idleSteps++
 				} else {
 					this.#states.totalWaitTime = 0
+					this.#states.idleSteps = 0
 				}
 
 				// identify_image is a "call once" tool. Don't rely on the model reading

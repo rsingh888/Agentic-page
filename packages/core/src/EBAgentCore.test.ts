@@ -2,7 +2,7 @@ import type { BrowserState, PageController } from '@eb-agent/page-controller'
 import { describe, expect, it, vi } from 'vitest'
 import * as z from 'zod/v4'
 
-import { EBAgentCore, tool } from './EBAgentCore'
+import { EBAgentCore, isGreetingOnly, tool } from './EBAgentCore'
 import type { ExecutionResult } from './types'
 
 type TestFetch = (...args: Parameters<typeof globalThis.fetch>) => Promise<Response>
@@ -358,5 +358,78 @@ describe.concurrent('EBAgentCore lifecycle', () => {
 			await expect(task).resolves.toMatchObject({ success: false, data: 'Task aborted' })
 			expect(agent.status).toBe('stopped')
 		})
+	})
+})
+
+describe('no-task deadlock', () => {
+	it('answers a bare greeting without running the agent loop', async () => {
+		const fetchMock = createFetchMock()
+		const agent = createAgent(fetchMock)
+
+		const result = await agent.execute('Hey')
+
+		// The whole 27-step trace started here: a greeting entered the loop, the model
+		// tried to ask what to do, and every route out of that was blocked.
+		expect(result.success).toBe(true)
+		expect(fetchMock).not.toHaveBeenCalled()
+		expect(result.data).toMatch(/don't have a task/i)
+	})
+
+	it('still runs the loop when a greeting carries an actual request', async () => {
+		const fetchMock = createFetchMock()
+		fetchMock.mockImplementation(async () => doneResponse('Added to cart.'))
+		const agent = createAgent(fetchMock)
+
+		await agent.execute('hi, add the blue shirt to my cart')
+
+		expect(fetchMock).toHaveBeenCalled()
+	})
+
+	it('lets `done` through when nothing actionable has happened yet', async () => {
+		const fetchMock = createFetchMock()
+		// A question-shaped `done` on the very first step: `looksNonTerminal` matches,
+		// but with no `ask_user` configured and no action taken, blocking it would
+		// leave the model no legal move at all.
+		fetchMock.mockImplementation(async () => doneResponse('What would you like me to do?'))
+		const agent = createAgent(fetchMock)
+
+		const result = await agent.execute('do something on this page')
+
+		expect(result.success).toBe(true)
+		expect(agent.status).toBe('completed')
+		// One step, not sixty.
+		expect(fetchMock).toHaveBeenCalledTimes(1)
+	})
+
+	it('stops a run that only ever waits, instead of burning the step budget', async () => {
+		const fetchMock = createFetchMock()
+		// A fresh Response per call: a body can only be read once, so a single shared
+		// instance would fail the second step for the wrong reason.
+		fetchMock.mockImplementation(async () => waitResponse(1))
+		const agent = createAgent(fetchMock, { maxSteps: 60 })
+
+		const result = await agent.execute('wait forever')
+
+		expect(result.success).toBe(false)
+		expect(result.data).toMatch(/took no action/i)
+		// The old build ran to maxSteps; the guard must cut in far earlier.
+		expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(6)
+	})
+})
+
+describe('isGreetingOnly', () => {
+	it('matches bare greetings and pleasantries', () => {
+		for (const input of ['Hey', 'hi', 'hello there', 'Good morning', 'thanks!', 'ok'])
+			expect(isGreetingOnly(input)).toBe(true)
+	})
+
+	it('does not swallow a real request that opens with a greeting', () => {
+		for (const input of [
+			'hi, search for shoes',
+			'hello can you check the price',
+			'thanks, now open the cart',
+			'ok do it',
+		])
+			expect(isGreetingOnly(input)).toBe(false)
 	})
 })
