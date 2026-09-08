@@ -25,7 +25,8 @@ dist-ssr
 *.sw?
 .qoder
 .txt
-
+*.tar.gz
+*.tgz
 # publish backup
 package.json.bak
 
