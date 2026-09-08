@@ -273,7 +273,9 @@ export class Panel {
 
 	show(): void {
 		this.wrapper.style.display = 'block'
-		void this.wrapper.offsetHeight
+		// Force a synchronous layout so the opacity/transform transition runs from the
+		// just-displayed state rather than being batched with it. Rect intentionally unused.
+		this.wrapper.getBoundingClientRect()
 		this.wrapper.style.opacity = '1'
 		this.wrapper.style.transform = 'translateX(-50%) translateY(0)'
 	}

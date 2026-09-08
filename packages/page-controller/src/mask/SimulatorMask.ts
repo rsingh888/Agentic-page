@@ -170,8 +170,10 @@ export class SimulatorMask extends EventTarget {
 		if (this.#disposed) return
 
 		this.#cursor.classList.remove(cursorStyles.clicking)
-		// Force reflow to restart animation
-		void this.#cursor.offsetHeight
+		// Force a synchronous layout between removing and re-adding the class, so the
+		// animation restarts instead of the two class changes being batched into no-op.
+		// The returned rect is unused; reading it is the side effect we want.
+		this.#cursor.getBoundingClientRect()
 		this.#cursor.classList.add(cursorStyles.clicking)
 	}
 
