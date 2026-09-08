@@ -78,12 +78,25 @@ export function modelPatch(body: Record<string, any>, baseURL?: string) {
 
 	if (modelName.startsWith('claude')) {
 		if (/opus|sonnet|haiku/.test(modelName)) {
-			debug('Patch Claude: disable thinking')
-			body.thinking = { type: 'disabled' }
-
 			// openrouter and Anthropic's own OpenAI-compatible endpoint both expect
-			// standard OpenAI tool_choice shapes. Only 3rd-party proxies speaking
-			// Claude's native Messages API format need this conversion.
+			// standard OpenAI shapes. Only 3rd-party proxies speaking Claude's native
+			// Messages API format take the native `thinking` object or Claude's
+			// tool_choice format, so both patches live behind the same guard.
+			if (provider === 'openrouter' || provider === 'anthropic') {
+				// `thinking` is not an OpenAI parameter, and the value we would send is
+				// wrong or rejected on current models anyway: `{ type: 'disabled' }` is a
+				// 400 on Fable, is rejected on Opus 5 above `high` effort, and is not the
+				// documented shape for Haiku 4.5. Disabling thinking on Opus 5 also makes
+				// it occasionally write a tool call into visible text instead of emitting a
+				// tool_use block — a silent no-op for an agent whose whole loop is tool
+				// calls. Ask for less reasoning with the OpenAI-standard parameter instead.
+				debug('Patch Claude: reasoning_effort=low (OpenAI-compatible endpoint)')
+				body.reasoning_effort = 'low'
+			} else {
+				debug('Patch Claude: disable thinking (native Messages API proxy)')
+				body.thinking = { type: 'disabled' }
+			}
+
 			if (provider !== 'openrouter' && provider !== 'anthropic') {
 				// Convert tool_choice to Claude format
 				if (body.tool_choice === 'required') {

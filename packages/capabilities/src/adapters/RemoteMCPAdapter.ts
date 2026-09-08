@@ -25,6 +25,10 @@ import { normalizeResult } from '../utils'
 
 const PROTOCOL_VERSION = '2025-06-18'
 
+/** Pagination bounds for `tools/list`. A misbehaving server must not hang the agent. */
+const MAX_TOOL_PAGES = 50
+const MAX_TOOLS = 500
+
 /** A tool as advertised by an MCP server's `tools/list`. */
 export interface RemoteMCPTool {
 	name: string
@@ -110,14 +114,41 @@ export class RemoteMCPAdapter {
 		await this.connect(signal)
 
 		const tools: RemoteMCPTool[] = []
+		const seenCursors = new Set<string>()
 		let cursor: string | undefined
+		let pages = 0
 
 		do {
 			const result = await this.#request('tools/list', cursor ? { cursor } : {}, signal)
 			if (Array.isArray(result?.tools)) tools.push(...(result.tools as RemoteMCPTool[]))
+
 			cursor = typeof result?.nextCursor === 'string' ? result.nextCursor : undefined
-			// Guard against a server that returns the same cursor forever.
-			if (tools.length > 500) break
+			if (!cursor) break
+
+			// Three independent stops. A repeated cursor is the obvious loop, but a
+			// server handing out a *fresh* cursor on every empty page loops just as
+			// hard, so page count and tool count bound it too — 500 tools is already
+			// far more than a model can usefully choose between.
+			if (seenCursors.has(cursor)) {
+				console.warn(
+					`[remote-mcp] "${this.config.name}" repeated pagination cursor; stopping after ${tools.length} tool(s).`
+				)
+				break
+			}
+			if (++pages >= MAX_TOOL_PAGES) {
+				console.warn(
+					`[remote-mcp] "${this.config.name}" exceeded ${MAX_TOOL_PAGES} tool pages; stopping after ${tools.length} tool(s).`
+				)
+				break
+			}
+			if (tools.length >= MAX_TOOLS) {
+				console.warn(
+					`[remote-mcp] "${this.config.name}" advertises more than ${MAX_TOOLS} tools; ignoring the rest.`
+				)
+				break
+			}
+
+			seenCursors.add(cursor)
 		} while (cursor)
 
 		return tools.filter((tool) => typeof tool?.name === 'string')
@@ -185,15 +216,26 @@ export class RemoteMCPAdapter {
 		}
 	}
 
-	async #request(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
+	async #request(
+		method: string,
+		params: unknown,
+		signal?: AbortSignal,
+		/** Set on the retry after a session expiry, so one 404 cannot loop. */
+		isRetry = false
+	): Promise<any> {
 		const id = this.#nextId++
 		const response = await this.#post({ jsonrpc: '2.0', id, method, params }, signal)
 
-		// The session expired — re-initialize from scratch, as the spec requires.
-		if (response.status === 404 && this.#sessionId) {
+		// The session expired. The spec requires starting a *new* session, which means
+		// running the handshake again — clearing the flags and re-sending the original
+		// call would just hit a server that has never seen this client.
+		if (response.status === 404 && this.#sessionId && method !== 'initialize' && !isRetry) {
 			this.#sessionId = null
 			this.#initialized = false
-			if (method !== 'initialize') return this.#request(method, params, signal)
+
+			await this.connect(signal)
+
+			return this.#request(method, params, signal, true)
 		}
 
 		if (!response.ok) {

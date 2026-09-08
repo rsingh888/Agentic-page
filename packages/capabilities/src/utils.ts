@@ -23,6 +23,16 @@ export function truncate(text: string, maxLength: number): string {
 }
 
 /**
+ * Hard-truncate without an ellipsis. Identifiers have a charset; prose does not —
+ * the `...` {@link truncate} appends is illegal in an OpenAI tool name, and a name
+ * carrying it makes the provider reject the whole request, not just that one tool.
+ */
+function clip(text: string, maxLength: number): string {
+	if (text.length <= maxLength) return text
+	return text.substring(0, maxLength)
+}
+
+/**
  * Render an unknown value as text without ever producing `[object Object]`.
  * Tool arguments and results come from the model and from site code, so neither
  * their type nor their serializability can be assumed.
@@ -58,7 +68,9 @@ export function normalizeName(name: string): string {
 		.replace(/[-_]{2,}/g, '_')
 		.replace(/^[-_]+|[-_]+$/g, '')
 
-	return truncate(cleaned || 'unnamed_capability', BUDGETS.name)
+	// Clip before the fallback, then re-strip: cutting at the budget can land on a
+	// separator, and `create_customer_with_billing_` reads badly in the prompt.
+	return clip(cleaned, BUDGETS.name).replace(/[-_]+$/, '') || 'unnamed_capability'
 }
 
 /**

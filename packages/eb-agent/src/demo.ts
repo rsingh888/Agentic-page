@@ -18,7 +18,9 @@ window.EBAgent = EBAgent
 console.log('🚀 eb-agent.js loaded!')
 
 // TODO: point these at the EqualByte LLM gateway (see PRODUCTIZATION-TASKS.md Phase 2/3).
-// Generic OpenAI-compatible placeholders — a real key/endpoint must be supplied via config.
+// Generic OpenAI-compatible placeholders — a real key/endpoint must be supplied via
+// config. There is deliberately no default key: the demo refuses to start without one
+// rather than shipping a bundle that calls a paid third-party API on the user's behalf.
 const DEMO_MODEL = 'claude-haiku-4-5'
 const DEMO_BASE_URL = 'https://api.anthropic.com/v1'
 const DEMO_API_KEY = ''
@@ -51,6 +53,21 @@ if (autoInit) {
 					? { model: import.meta.env.LLM_VISION_MODEL_NAME, baseURL, apiKey }
 					: undefined,
 			}
+		}
+
+		// No key, no agent. Constructing one anyway produces a panel that looks ready
+		// and then 401s on the user's first message, with the cause buried in a network
+		// tab — the demo has no key by default, so this is the common path, not an edge
+		// case. `?apiKey=` is accepted for local testing only: a key in a URL lands in
+		// history, referrers and any analytics the host page runs.
+		if (!config.apiKey) {
+			console.error(
+				'[eb-agent] No API key configured, so the demo agent was not started.\n' +
+					'  Build-time: set LLM_API_KEY (with LLM_BASE_URL / LLM_MODEL_NAME as needed).\n' +
+					'  Runtime:    add ?apiKey=… to the script URL — local testing only, never production.\n' +
+					`  Endpoint would have been: ${config.baseURL}`
+			)
+			return
 		}
 
 		// Create agent

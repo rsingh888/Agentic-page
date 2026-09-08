@@ -16,7 +16,22 @@
 export interface Locator {
 	/** `#id` / `[name=...]` / `[data-testid=...]` — cheap and stable when present. */
 	selector?: string
-	/** Absolute-ish XPath captured at scan time. Survives attribute churn, not restructuring. */
+	/**
+	 * Structural CSS path (`body > div:nth-of-type(2) > form > input`), always
+	 * computed. Survives attribute churn, not restructuring.
+	 *
+	 * @remarks
+	 * A CSS path rather than an XPath because it resolves through the same
+	 * `querySelector` as every other strategy, and because `document.evaluate` is not
+	 * universally available — happy-dom, which this package's own tests run on, does
+	 * not implement it, so an XPath-only fallback would be silently dead code here.
+	 */
+	path?: string
+	/**
+	 * XPath captured by the caller, when it has one (the DOM-tree extractor does).
+	 * Tried before {@link path} since a caller-supplied expression is better
+	 * informed, and skipped entirely in environments without `document.evaluate`.
+	 */
 	xpath?: string
 	/** Visible label/text used as a last-resort anchor. */
 	text?: string
@@ -31,13 +46,49 @@ function cssEscapeValue(value: string): string {
 }
 
 /**
+ * Positional CSS path for an element, used as the fallback anchor.
+ *
+ * @remarks
+ * Deliberately below `selector` in the preference order: it survives attribute
+ * churn (a regenerated class name, a dropped `id`) but not restructuring, and after
+ * a re-render it can resolve to a *different* element in the same position. That is
+ * why {@link resolveLocator} verifies containment when a scope is supplied.
+ */
+function computePath(element: HTMLElement): string {
+	const parts: string[] = []
+	let node: HTMLElement | null = element
+
+	while (node && node !== node.ownerDocument?.body) {
+		const tag = node.tagName.toLowerCase()
+		const parent: HTMLElement | null = node.parentElement
+
+		if (!parent) break
+
+		const twins = Array.from(parent.children).filter((child) => child.tagName === node!.tagName)
+		parts.unshift(twins.length > 1 ? `${tag}:nth-of-type(${twins.indexOf(node) + 1})` : tag)
+		node = parent
+	}
+
+	return ['body', ...parts].join(' > ')
+}
+
+/**
  * Build the most stable locator we can for an element.
  *
  * Preference order reflects what actually survives a redesign: explicit test hooks
  * and form field names outlive generated class names and DOM position.
  */
 export function buildLocator(element: HTMLElement, xpath?: string): Locator {
-	const locator: Locator = { xpath, tagName: element.tagName.toLowerCase() }
+	// `path` is always populated. Every caller omitted the optional `xpath`
+	// argument, which left the only structural anchor undefined and silently reduced
+	// the "ordered fallbacks" below to selector-then-text — so an input with no
+	// id/name/testid/aria-label produced `{ tagName: 'input' }`, which resolves to
+	// nothing and broke the capability on its first call.
+	const locator: Locator = {
+		path: computePath(element),
+		xpath,
+		tagName: element.tagName.toLowerCase(),
+	}
 
 	const testId =
 		element.getAttribute('data-testid') ??
@@ -94,10 +145,15 @@ function looksGenerated(id: string): boolean {
 	)
 }
 
-/** Resolve an XPath to an element, tolerating malformed expressions. */
-function resolveXPath(xpath: string, root: Document): HTMLElement | null {
+/**
+ * Resolve an XPath, tolerating malformed expressions and DOM implementations that
+ * do not support XPath at all (happy-dom has no `document.evaluate`).
+ */
+function resolveXPath(xpath: string, doc: Document): HTMLElement | null {
+	if (typeof doc.evaluate !== 'function' || typeof XPathResult === 'undefined') return null
+
 	try {
-		const result = root.evaluate(xpath, root, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
+		const result = doc.evaluate(xpath, doc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)
 		const node = result.singleNodeValue
 		return node instanceof HTMLElement ? node : null
 	} catch {
@@ -105,12 +161,29 @@ function resolveXPath(xpath: string, root: Document): HTMLElement | null {
 	}
 }
 
+/** Where a locator is allowed to match: a whole document, or one subtree. */
+export type LocatorRoot = Document | HTMLElement
+
+function ownerDocumentOf(root: LocatorRoot): Document {
+	return root instanceof Document ? root : (root.ownerDocument ?? document)
+}
+
+/** Whether a candidate is inside the search root. A Document contains everything. */
+function withinRoot(candidate: HTMLElement, root: LocatorRoot): boolean {
+	return root instanceof Document ? true : root.contains(candidate)
+}
+
 /**
  * Find the element a locator points at, trying each strategy in turn.
- * Returns `null` rather than throwing so callers can report a precise,
- * actionable message about which field went missing.
+ *
+ * @param root
+ * Restricts the search to one subtree. **Pass the capability's container** when
+ * resolving its fields: a page with two similar forms has two `input[name="q"]`,
+ * and a document-wide `querySelector` silently returns the first one — so a
+ * capability generated for the second form drives the first. Returns `null` rather
+ * than throwing so callers can report which field went missing.
  */
-export function resolveLocator(locator: Locator, root: Document = document): HTMLElement | null {
+export function resolveLocator(locator: Locator, root: LocatorRoot = document): HTMLElement | null {
 	if (locator.selector) {
 		try {
 			const found = root.querySelector<HTMLElement>(locator.selector)
@@ -121,8 +194,21 @@ export function resolveLocator(locator: Locator, root: Document = document): HTM
 	}
 
 	if (locator.xpath) {
-		const found = resolveXPath(locator.xpath, root)
-		if (found) return found
+		// Absolute, so it is evaluated against the document and then checked against
+		// the root rather than being evaluated inside it.
+		const found = resolveXPath(locator.xpath, ownerDocumentOf(root))
+		if (found && withinRoot(found, root)) return found
+	}
+
+	if (locator.path) {
+		try {
+			// Also document-absolute (it starts at `body`), so the same containment
+			// check applies — this is what keeps a scoped lookup from escaping.
+			const found = ownerDocumentOf(root).querySelector<HTMLElement>(locator.path)
+			if (found && withinRoot(found, root)) return found
+		} catch {
+			// Fall through to the text anchor.
+		}
 	}
 
 	if (locator.text) {
@@ -136,7 +222,7 @@ export function resolveLocator(locator: Locator, root: Document = document): HTM
 }
 
 /** True when the locator still points at a live, attached element. */
-export function isResolvable(locator: Locator, root: Document = document): boolean {
+export function isResolvable(locator: Locator, root: LocatorRoot = document): boolean {
 	const element = resolveLocator(locator, root)
 	return Boolean(element && element.isConnected)
 }

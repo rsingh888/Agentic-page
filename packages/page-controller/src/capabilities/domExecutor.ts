@@ -39,6 +39,23 @@ export async function executeDomCapability(
 ): Promise<DomExecutionResult> {
 	signal?.throwIfAborted()
 
+	// Resolve the capability's own container first and scope every field and the
+	// submit control to it. Without this each locator is matched document-wide, so
+	// on a page with two similar forms `search_customer_2` silently fills and
+	// submits form #1 — a wrong action reported as a success, which is worse than
+	// an error. A container that no longer resolves means the page restructured and
+	// the descriptor's assumptions no longer hold, so we stop rather than guess.
+	const scope = resolveLocator(descriptor.container)
+
+	if (!scope || !scope.isConnected) {
+		return {
+			success: false,
+			message:
+				`❌ The section of the page that ${descriptor.name} was generated from is no longer ` +
+				`there. Refusing to guess which element to use — fall back to direct DOM interaction.`,
+		}
+	}
+
 	const filled: string[] = []
 
 	for (const field of descriptor.fields) {
@@ -57,7 +74,7 @@ export async function executeDomCapability(
 			continue
 		}
 
-		const element = resolveLocator(field.locator)
+		const element = resolveLocator(field.locator, scope)
 		if (!element || !element.isConnected) {
 			return {
 				success: false,
@@ -87,7 +104,7 @@ export async function executeDomCapability(
 		}
 	}
 
-	const submit = resolveLocator(descriptor.submit.locator)
+	const submit = resolveLocator(descriptor.submit.locator, scope)
 	if (!submit || !submit.isConnected) {
 		// The form is filled; a missing submit button is recoverable by the DOM agent.
 		return {
@@ -106,7 +123,7 @@ export async function executeDomCapability(
 
 	signal?.throwIfAborted()
 
-	const output = readBack(descriptor)
+	const output = readBack(scope)
 
 	return {
 		success: true,
@@ -166,15 +183,15 @@ async function applyFieldValue(
  * Read the capability's own container after submitting.
  *
  * Search-style actions are only useful if the agent gets the results back, and the
- * container is where an application renders them. When the container is gone (the
- * app navigated), fall back to the main landmark.
+ * container is where an application renders them. Takes the container resolved at
+ * the start of execution rather than re-resolving it, so the text read back comes
+ * from the element we actually drove. If submitting detached it (the app navigated
+ * or re-rendered), fall back to the main landmark.
  */
-function readBack(descriptor: DomCapabilityDescriptor): string | undefined {
-	const container = resolveLocator(descriptor.container)
-	const target =
-		container && container.isConnected
-			? (container.parentElement ?? container)
-			: (document.querySelector('main') ?? document.body)
+function readBack(container: HTMLElement): string | undefined {
+	const target = container.isConnected
+		? (container.parentElement ?? container)
+		: (document.querySelector('main') ?? document.body)
 
 	const text = (target?.innerText ?? '').replace(/\s{2,}/g, ' ').trim()
 	if (!text) return undefined

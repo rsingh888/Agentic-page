@@ -591,9 +591,18 @@ export { type ApiExecutionResult } from './capabilities/apiExecutor'
 export {
 	type ApiCallRecord,
 	type ApiCapabilityDescriptor,
+	classifyHeader,
 	clearApiCalls,
 	getApiCalls,
+	getLiveCredentialHeaders,
 	inferApiCapabilities,
 	observeApiCalls,
+	redactHeaders,
 } from './capabilities/apiObserver'
-export { type Locator, buildLocator, isResolvable, resolveLocator } from './capabilities/locator'
+export {
+	type Locator,
+	type LocatorRoot,
+	buildLocator,
+	isResolvable,
+	resolveLocator,
+} from './capabilities/locator'

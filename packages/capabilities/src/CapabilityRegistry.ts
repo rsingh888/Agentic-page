@@ -65,28 +65,22 @@ export class CapabilityRegistry extends EventTarget {
 		return capability
 	}
 
-	/** Register many at once, emitting a single `change` event. */
+	/**
+	 * Register many at once, emitting a single `change` event.
+	 *
+	 * @remarks
+	 * Delegates to {@link register} rather than repeating its normalization: the two
+	 * copies had already drifted apart in review, and any fix to name sanitizing or
+	 * id derivation would otherwise have to be made twice.
+	 */
 	registerAll(inputs: CapabilityInput[]): Capability[] {
-		const registered = inputs.map((input) => {
-			const name = normalizeName(input.name)
-			const id = input.id ?? `${input.source}:${name}`
-			const capability: Capability = {
-				...input,
-				id,
-				name,
-				description: sanitizeDescription(input.description ?? ''),
-				inputSchema: sanitizeSchema(input.inputSchema),
-				outputSchema: input.outputSchema ? sanitizeSchema(input.outputSchema) : undefined,
-				confidence: clampConfidence(input.confidence),
-			}
-			this.#capabilities.set(id, capability)
-			if (!this.#order.has(id)) this.#order.set(id, this.#sequence++)
-			return capability
-		})
-
-		if (registered.length > 0) this.#emitChange()
-
-		return registered
+		this.#suppressChange = true
+		try {
+			return inputs.map((input) => this.register(input))
+		} finally {
+			this.#suppressChange = false
+			if (inputs.length > 0) this.#emitChange()
+		}
 	}
 
 	/** Remove one capability by id. Returns whether anything was removed. */
@@ -144,8 +138,17 @@ export class CapabilityRegistry extends EventTarget {
 
 		const candidates = this.all().filter((capability) => {
 			if (capability.confidence < minConfidence) return false
-			if (page && capability.page && !samePage(capability.page, page)) return false
-			return true
+
+			// `undefined` means the caller wants every page; an empty string means the
+			// caller asked to scope but does not know where it is (pre-navigation, or
+			// `about:blank`). Treating those the same let capabilities scoped to other
+			// routes into the toolset, where `maxExposed` then silently truncated the
+			// real ones. When the page is unknown, only unscoped capabilities qualify.
+			if (page === undefined) return true
+			if (!capability.page) return true
+			if (!page) return false
+
+			return samePage(capability.page, page)
 		})
 
 		// Deduplicate: one winner per business action.
@@ -221,7 +224,12 @@ export class CapabilityRegistry extends EventTarget {
 		return (this.#order.get(candidate.id) ?? 0) < (this.#order.get(incumbent.id) ?? 0)
 	}
 
+	/** Set while {@link registerAll} batches, so callers see one event, not N. */
+	#suppressChange = false
+
 	#emitChange(): void {
+		if (this.#suppressChange) return
+
 		this.dispatchEvent(new Event('change'))
 	}
 }

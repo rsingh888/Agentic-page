@@ -17,6 +17,9 @@
  *    already made, with the headers it used — CSRF tokens included — and the
  *    browser's own cookies. We never mint credentials or skip an auth step.
  * 3. **Observation is opt-in** and only records shapes it can model.
+ * 4. **Credentials are borrowed, never stored.** Authorization-style headers are
+ *    kept out of every persisted structure and read live at call time, so a token
+ *    never reaches the registry, the review dashboard or the audit trail.
  */
 import type { Locator } from './locator'
 
@@ -29,6 +32,11 @@ export interface ApiCallRecord {
 	query: Record<string, string>
 	/** Header names/values the app sent that we must reproduce (e.g. CSRF tokens). */
 	headers: Record<string, string>
+	/**
+	 * Names of credential headers the application sent. The values are deliberately
+	 * not stored here — see {@link CREDENTIAL_HEADER}.
+	 */
+	deferredHeaders: string[]
 	/** Parsed JSON request body, when there was one. */
 	body?: Record<string, unknown>
 	status: number
@@ -50,6 +58,8 @@ export interface ApiCapabilityDescriptor {
 	/** Path placeholder names, e.g. `id` for `/api/orders/{id}`. */
 	pathParams: string[]
 	headers: Record<string, string>
+	/** Credential header names this endpoint needs, resolved live at call time. */
+	deferredHeaders: string[]
 	risk: 'read' | 'reversible' | 'consequential'
 	confidence: number
 	page: string
@@ -61,15 +71,90 @@ export interface ApiCapabilityDescriptor {
  * Headers worth reproducing on replay. Everything else (Content-Length, Origin,
  * cookies) is set by the browser and must not be spoofed by us.
  */
-const REPLAYABLE_HEADER = /^(x-|content-type$|accept$|authorization$)/i
+const REPLAYABLE_HEADER = /^(x-|content-type$|accept$)/i
+
+/**
+ * Credential-bearing headers: observed, but their values never enter an
+ * {@link ApiCallRecord} or an {@link ApiCapabilityDescriptor}.
+ *
+ * @remarks
+ * A descriptor is long-lived state — it sits in the capability registry and is
+ * surfaced through `inventory()` to the review dashboard and through the audit
+ * trail. A bearer token snapshotted at scan time would be both a leak into all of
+ * those surfaces and *stale* by the time the capability is actually called, an
+ * hour and a token refresh later. So the value is read live at execution time from
+ * {@link getLiveCredentialHeaders} instead, and only the header *name* is stored.
+ *
+ * Checked before {@link REPLAYABLE_HEADER}, since `x-api-key` matches both.
+ */
+const CREDENTIAL_HEADER = /^(authorization|proxy-authorization|x-api-key|x-auth-token)$/i
 
 /** Headers we deliberately never capture or replay. */
 const FORBIDDEN_HEADER = /^(cookie|set-cookie|host|content-length|origin|referer)$/i
 
+/**
+ * Header names whose values must never be rendered to a human surface, even when
+ * we do replay them. A CSRF token is required for replay to work, but it has no
+ * business appearing in a dashboard or an audit log.
+ */
+const SECRET_HEADER =
+	/^(authorization|proxy-authorization|.*api[-_]?key.*|.*auth.*|.*token.*|.*secret.*|.*session.*)$/i
+
 const MAX_RECORDS = 100
 
-let installed = false
+/**
+ * How many live callers have asked for observation.
+ *
+ * @remarks
+ * The patches are process-global — there is one `window.fetch` — but callers are
+ * not: two agent instances on the same page each start and stop their own
+ * observation. Refcounting is what keeps the first agent's `dispose()` from
+ * unpatching networking out from under the second, and what gives the second a
+ * real disposer instead of a silent no-op.
+ */
+let installed = 0
+/** Removes the patches. Set while `installed > 0`. */
+let uninstall: (() => void) | null = null
 let records: ApiCallRecord[] = []
+
+/**
+ * The most recent credential headers seen per origin. Module-scoped and never
+ * serialized: {@link getApiCalls}, the descriptors and the registry all exclude it.
+ */
+const liveCredentials = new Map<string, Record<string, string>>()
+
+/**
+ * Redact credential values for any human-facing surface (review dashboard, audit
+ * trail, prompt). Call this at the boundary rather than trusting each caller.
+ */
+export function redactHeaders(headers: Record<string, string>): Record<string, string> {
+	return Object.fromEntries(
+		Object.entries(headers).map(([key, value]) => [
+			key,
+			SECRET_HEADER.test(key) ? '« redacted »' : value,
+		])
+	)
+}
+
+/**
+ * The live credential headers for an origin, read at call time by the API
+ * executor. Returns an empty object when the application never sent one — in that
+ * case the request rides on cookies alone, which is the common case.
+ */
+export function getLiveCredentialHeaders(origin: string): Record<string, string> {
+	return { ...(liveCredentials.get(origin) ?? {}) }
+}
+
+/** Record a credential header's live value without ever persisting it. */
+function rememberCredentials(url: string, credentials: Record<string, string>): void {
+	if (Object.keys(credentials).length === 0) return
+	try {
+		const { origin } = new URL(url, window.location.href)
+		liveCredentials.set(origin, { ...liveCredentials.get(origin), ...credentials })
+	} catch {
+		// Unparseable URL — nothing to key the credentials on. Drop them.
+	}
+}
 
 function sameOrigin(url: string): boolean {
 	try {
@@ -79,10 +164,28 @@ function sameOrigin(url: string): boolean {
 	}
 }
 
-function pickHeaders(
-	headers: Headers | Record<string, string> | undefined
-): Record<string, string> {
-	const result: Record<string, string> = {}
+/** Split observed headers into what we store, what we defer, and what we drop. */
+interface ClassifiedHeaders {
+	/** Safe to persist in a record and a descriptor. */
+	headers: Record<string, string>
+	/** Credential values, for the live store only — never persisted. */
+	credentials: Record<string, string>
+	/** Credential header names, safe to persist. */
+	deferred: string[]
+}
+
+export function classifyHeader(
+	name: string
+): 'forbidden' | 'credential' | 'replayable' | 'ignored' {
+	if (FORBIDDEN_HEADER.test(name)) return 'forbidden'
+	// Checked before `replayable`: `x-api-key` matches both patterns.
+	if (CREDENTIAL_HEADER.test(name)) return 'credential'
+	if (REPLAYABLE_HEADER.test(name)) return 'replayable'
+	return 'ignored'
+}
+
+function pickHeaders(headers: Headers | Record<string, string> | undefined): ClassifiedHeaders {
+	const result: ClassifiedHeaders = { headers: {}, credentials: {}, deferred: [] }
 	if (!headers) return result
 
 	const entries: [string, string][] =
@@ -91,9 +194,17 @@ function pickHeaders(
 			: Object.entries(headers).map(([key, value]) => [key, value])
 
 	for (const [key, value] of entries) {
-		if (FORBIDDEN_HEADER.test(key)) continue
-		if (!REPLAYABLE_HEADER.test(key)) continue
-		result[key] = value
+		switch (classifyHeader(key)) {
+			case 'credential':
+				result.credentials[key] = value
+				result.deferred.push(key)
+				break
+			case 'replayable':
+				result.headers[key] = value
+				break
+			default:
+				break
+		}
 	}
 
 	return result
@@ -123,11 +234,22 @@ function record(entry: ApiCallRecord): void {
  */
 export function observeApiCalls(): () => void {
 	if (typeof window === 'undefined') return () => undefined
-	if (installed) return () => undefined
 
-	installed = true
+	if (installed > 0) {
+		installed++
+		return makeDisposer()
+	}
 
-	const originalFetch = window.fetch.bind(window)
+	installed = 1
+
+	// Two references on purpose: `originalFetch` is the exact value to restore, and
+	// `callFetch` is the bound form we invoke (a bare `fetch()` call would lose its
+	// receiver). Restoring the bound copy instead would leave a wrapper behind and
+	// stack another `bind` on every install/uninstall cycle — which is what capturing
+	// only the bound form used to do.
+	// eslint-disable-next-line @typescript-eslint/unbound-method -- captured to restore, not to call
+	const originalFetch = window.fetch
+	const callFetch = originalFetch.bind(window)
 	// Intentionally unbound: these are re-invoked with `.call(this, …)` so the
 	// original methods still see the real XHR instance as their receiver.
 	/* eslint-disable @typescript-eslint/unbound-method */
@@ -137,7 +259,7 @@ export function observeApiCalls(): () => void {
 	/* eslint-enable @typescript-eslint/unbound-method */
 
 	window.fetch = async function patchedFetch(input: RequestInfo | URL, init?: RequestInit) {
-		const response = await originalFetch(input as RequestInfo, init)
+		const response = await callFetch(input as RequestInfo, init)
 
 		try {
 			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -146,17 +268,20 @@ export function observeApiCalls(): () => void {
 					init?.method ?? (input instanceof Request ? input.method : 'GET')
 				).toUpperCase()
 				const parsed = new URL(url, window.location.href)
+				const classified = pickHeaders(
+					init?.headers instanceof Headers
+						? init.headers
+						: (init?.headers as Record<string, string> | undefined)
+				)
+				rememberCredentials(parsed.href, classified.credentials)
 
 				record({
 					method,
 					url: parsed.href,
 					path: parsed.pathname,
 					query: Object.fromEntries(parsed.searchParams.entries()),
-					headers: pickHeaders(
-						init?.headers instanceof Headers
-							? init.headers
-							: (init?.headers as Record<string, string> | undefined)
-					),
+					headers: classified.headers,
+					deferredHeaders: classified.deferred,
 					body: parseBody(init?.body),
 					status: response.status,
 					jsonResponse: (response.headers.get('content-type') ?? '').includes('json'),
@@ -174,6 +299,9 @@ export function observeApiCalls(): () => void {
 		__ebMethod?: string
 		__ebUrl?: string
 		__ebHeaders?: Record<string, string>
+		/** Credential values for this request, moved to the live store on send. */
+		__ebCredentials?: Record<string, string>
+		__ebDeferred?: string[]
 	}
 
 	XMLHttpRequest.prototype.open = function (
@@ -185,6 +313,8 @@ export function observeApiCalls(): () => void {
 		this.__ebMethod = method?.toUpperCase()
 		this.__ebUrl = typeof url === 'string' ? url : url.href
 		this.__ebHeaders = {}
+		this.__ebCredentials = {}
+		this.__ebDeferred = []
 		return (originalOpen as (...args: unknown[]) => void).apply(this, [method, url, ...rest])
 	} as typeof XMLHttpRequest.prototype.open
 
@@ -193,8 +323,13 @@ export function observeApiCalls(): () => void {
 		name: string,
 		value: string
 	) {
-		if (this.__ebHeaders && !FORBIDDEN_HEADER.test(name) && REPLAYABLE_HEADER.test(name)) {
-			this.__ebHeaders[name] = value
+		if (this.__ebHeaders) {
+			const kind = classifyHeader(name)
+			if (kind === 'replayable') this.__ebHeaders[name] = value
+			else if (kind === 'credential') {
+				this.__ebCredentials![name] = value
+				this.__ebDeferred!.push(name)
+			}
 		}
 		return originalSetHeader.call(this, name, value)
 	}
@@ -203,37 +338,67 @@ export function observeApiCalls(): () => void {
 		this: TrackedXHR,
 		body?: Document | XMLHttpRequestBodyInit | null
 	) {
-		this.addEventListener('loadend', () => {
-			try {
-				const url = this.__ebUrl
-				if (!url || !sameOrigin(url)) return
-				const parsed = new URL(url, window.location.href)
+		// `once`: a reused XHR calls `send()` again, and without this every previous
+		// send's listener would still be attached and would re-record on each
+		// subsequent completion.
+		this.addEventListener(
+			'loadend',
+			() => {
+				try {
+					const url = this.__ebUrl
+					if (!url || !sameOrigin(url)) return
+					const parsed = new URL(url, window.location.href)
 
-				record({
-					method: this.__ebMethod ?? 'GET',
-					url: parsed.href,
-					path: parsed.pathname,
-					query: Object.fromEntries(parsed.searchParams.entries()),
-					headers: this.__ebHeaders ?? {},
-					body: parseBody(body),
-					status: this.status,
-					jsonResponse: (this.getResponseHeader('content-type') ?? '').includes('json'),
-					observedAt: Date.now(),
-				})
-			} catch (error) {
-				console.debug('[api-observer] failed to record xhr', error)
-			}
-		})
+					rememberCredentials(parsed.href, this.__ebCredentials ?? {})
+
+					record({
+						method: this.__ebMethod ?? 'GET',
+						url: parsed.href,
+						path: parsed.pathname,
+						query: Object.fromEntries(parsed.searchParams.entries()),
+						headers: this.__ebHeaders ?? {},
+						deferredHeaders: this.__ebDeferred ?? [],
+						body: parseBody(body),
+						status: this.status,
+						jsonResponse: (this.getResponseHeader('content-type') ?? '').includes('json'),
+						observedAt: Date.now(),
+					})
+				} catch (error) {
+					console.debug('[api-observer] failed to record xhr', error)
+				}
+			},
+			{ once: true }
+		)
 
 		return originalSend.call(this, body ?? null)
 	}
 
-	return () => {
+	uninstall = () => {
 		window.fetch = originalFetch
 		XMLHttpRequest.prototype.open = originalOpen
 		XMLHttpRequest.prototype.send = originalSend
 		XMLHttpRequest.prototype.setRequestHeader = originalSetHeader
-		installed = false
+	}
+
+	return makeDisposer()
+}
+
+/**
+ * One caller's release handle. Idempotent: calling it twice must not drop the
+ * refcount below what other callers still hold.
+ */
+function makeDisposer(): () => void {
+	let released = false
+
+	return () => {
+		if (released) return
+		released = true
+
+		installed = Math.max(0, installed - 1)
+		if (installed === 0) {
+			uninstall?.()
+			uninstall = null
+		}
 	}
 }
 
@@ -244,6 +409,9 @@ export function getApiCalls(): ApiCallRecord[] {
 
 export function clearApiCalls(): void {
 	records = []
+	// Credentials are session state, not observations — drop them on the same reset
+	// so a disposed agent leaves no token behind in module memory.
+	liveCredentials.clear()
 }
 
 /** Path segments that look like identifiers rather than resource names. */
@@ -254,6 +422,19 @@ function isIdentifierSegment(segment: string): boolean {
 		/^[0-9a-f]{16,}$/i.test(segment)
 	)
 }
+
+/**
+ * Endpoints whose path names a money- or account-moving action.
+ *
+ * @remarks
+ * `domScanner`'s ACTION_VERBS already classifies these as consequential from button
+ * text; without the same rule here, risk is inferred from the HTTP verb alone and
+ * an observed `POST /api/orders` reaches the planner as a `reversible` — that is,
+ * auto-approved — `create_order` that spends the user's money. The method tells you
+ * the shape of a request, never its consequence.
+ */
+const CONSEQUENTIAL_PATH =
+	/(^|\/|_|-)(pay|payment|payments|checkout|charge|charges|order|orders|purchase|purchases|refund|refunds|transfer|transfers|payout|payouts|withdraw|withdrawal|subscribe|subscription|subscriptions|invoice|invoices|billing)(s?)($|\/|_|-|\{)/i
 
 const METHOD_VERBS: Record<string, { verb: string; risk: ApiCapabilityDescriptor['risk'] }> = {
 	GET: { verb: 'get', risk: 'read' },
@@ -322,7 +503,14 @@ export function inferApiCapabilities(
 
 	for (const [, group] of groups) {
 		const [first] = group.calls
-		const { verb, risk } = METHOD_VERBS[first.method]
+		const { verb, risk: methodRisk } = METHOD_VERBS[first.method]
+
+		// Reading an invoice is not consequential; creating one is. Only escalate
+		// methods that already change something.
+		const risk: ApiCapabilityDescriptor['risk'] =
+			methodRisk !== 'read' && CONSEQUENTIAL_PATH.test(group.template)
+				? 'consequential'
+				: methodRisk
 
 		const resourceSegments = group.template
 			.split('/')
@@ -336,7 +524,11 @@ export function inferApiCapabilities(
 		// Merge body/query field names seen across every call in the group.
 		const bodyFields: string[] = []
 		const queryFields: string[] = []
+		const deferredHeaders: string[] = []
 		for (const call of group.calls) {
+			for (const name of call.deferredHeaders) {
+				if (!deferredHeaders.includes(name)) deferredHeaders.push(name)
+			}
 			for (const field of Object.keys(call.body ?? {})) {
 				if (!bodyFields.includes(field)) bodyFields.push(field)
 			}
@@ -359,6 +551,7 @@ export function inferApiCapabilities(
 			queryFields,
 			pathParams: group.params,
 			headers: first.headers,
+			deferredHeaders,
 			risk,
 			confidence: Number(confidence.toFixed(2)),
 			page,

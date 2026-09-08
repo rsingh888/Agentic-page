@@ -126,3 +126,109 @@ describe('CapabilityRegistry', () => {
 		expect(changes).toBe(2)
 	})
 })
+
+describe('page scoping', () => {
+	function scoped(page: string | undefined) {
+		const registry = new CapabilityRegistry()
+		registry.register({
+			name: 'checkout',
+			description: 'Checkout on the cart page',
+			inputSchema: { type: 'object', properties: {} },
+			source: 'dom',
+			executionType: 'dom',
+			risk: 'reversible',
+			confidence: 1,
+			page: 'https://shop.example/cart',
+			execute: async () => ({ content: '' }),
+		})
+		registry.register({
+			name: 'global_search',
+			description: 'Available anywhere',
+			inputSchema: { type: 'object', properties: {} },
+			source: 'developer_defined',
+			executionType: 'javascript',
+			risk: 'read',
+			confidence: 1,
+			execute: async () => ({ content: '' }),
+		})
+		return registry.list({ page }).map((capability) => capability.name)
+	}
+
+	it('returns everything when no page is given', () => {
+		expect(scoped(undefined).sort()).toEqual(['checkout', 'global_search'])
+	})
+
+	it('returns page-scoped capabilities on their own page', () => {
+		expect(scoped('https://shop.example/cart').sort()).toEqual(['checkout', 'global_search'])
+	})
+
+	it('withholds capabilities scoped to another route', () => {
+		expect(scoped('https://shop.example/account')).toEqual(['global_search'])
+	})
+
+	it('withholds page-scoped capabilities when the page is unknown', () => {
+		// Empty string means "scope me, but I don't know where I am" — pre-navigation
+		// or about:blank. It used to skip the filter entirely and leak every route's
+		// capabilities into one toolset.
+		expect(scoped('')).toEqual(['global_search'])
+	})
+})
+
+describe('registerAll', () => {
+	const inputs = [
+		{
+			name: 'Search Customers',
+			description: 'one',
+			inputSchema: { type: 'object' as const, properties: {} },
+			source: 'dom' as const,
+			executionType: 'dom' as const,
+			risk: 'read' as const,
+			confidence: 1,
+			execute: async () => ({ content: '' }),
+		},
+		{
+			name: 'create pull request review comment for repository',
+			description: 'two',
+			inputSchema: { type: 'object' as const, properties: {} },
+			source: 'dom' as const,
+			executionType: 'dom' as const,
+			risk: 'read' as const,
+			confidence: 1,
+			execute: async () => ({ content: '' }),
+		},
+	]
+
+	it('normalizes exactly as register does', () => {
+		const batched = new CapabilityRegistry()
+		const singly = new CapabilityRegistry()
+
+		const fromBatch = batched.registerAll(inputs)
+		const fromSingle = inputs.map((input) => singly.register(input))
+
+		// The two code paths were duplicated; this pins them together.
+		expect(fromBatch.map((c) => c.name)).toEqual(fromSingle.map((c) => c.name))
+		expect(fromBatch.map((c) => c.id)).toEqual(fromSingle.map((c) => c.id))
+		expect(fromBatch[1].name.length).toBeLessThanOrEqual(30)
+		expect(fromBatch[1].name).toMatch(/^[a-z0-9_-]+$/)
+	})
+
+	it('emits a single change event for the whole batch', () => {
+		const registry = new CapabilityRegistry()
+		let changes = 0
+		registry.addEventListener('change', () => changes++)
+
+		registry.registerAll(inputs)
+
+		expect(changes).toBe(1)
+	})
+
+	it('emits nothing for an empty batch', () => {
+		const registry = new CapabilityRegistry()
+		let changes = 0
+		registry.addEventListener('change', () => changes++)
+
+		registry.registerAll([])
+
+		expect(changes).toBe(0)
+	})
+})

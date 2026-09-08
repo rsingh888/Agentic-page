@@ -72,7 +72,7 @@ describe('capability layer end to end', () => {
 	})
 
 	it('generates a business action for the form that has no declared tool', async () => {
-		const { manager } = makeManager()
+		const { manager } = makeManager({ requireReviewBeforeUse: false })
 
 		await manager.refresh(window.location.href)
 
@@ -182,7 +182,7 @@ describe('capability layer end to end', () => {
 	})
 
 	it('exposes capabilities to the agent as namespaced tools', async () => {
-		const { manager } = makeManager()
+		const { manager } = makeManager({ requireReviewBeforeUse: false })
 		await manager.refresh(window.location.href)
 
 		const tools = manager.getTools(window.location.href)
@@ -192,7 +192,7 @@ describe('capability layer end to end', () => {
 	})
 
 	it('describes capabilities for the prompt as data, not instructions', async () => {
-		const { manager } = makeManager()
+		const { manager } = makeManager({ requireReviewBeforeUse: false })
 		await manager.refresh(window.location.href)
 
 		const block = manager.describeForPrompt(window.location.href)
@@ -270,7 +270,7 @@ describe('capability layer end to end', () => {
 	})
 
 	it('prefers an API-backed implementation over the DOM-backed one', async () => {
-		const { manager } = makeManager()
+		const { manager } = makeManager({ requireReviewBeforeUse: false })
 		await manager.refresh(window.location.href)
 
 		// As the API observer would register it, for the same business action.
@@ -291,6 +291,71 @@ describe('capability layer end to end', () => {
 
 		expect(exposed).toHaveLength(1)
 		expect(exposed[0].executionType).toBe('api')
+	})
+
+	it('withholds an inferred state-changing capability until a human approves it', async () => {
+		const { manager } = makeManager()
+		await manager.refresh(window.location.href)
+
+		// `apply_coupon` is generated from markup and changes state, so the planner
+		// must not see it while its review state is still `pending`.
+		expect(manager.registry.getByName('apply_coupon')).toBeDefined()
+		expect(manager.exposed(window.location.href).map((c) => c.name)).not.toContain('apply_coupon')
+		expect(manager.awaitingReview(window.location.href).map((c) => c.name)).toContain(
+			'apply_coupon'
+		)
+		expect(manager.stats(window.location.href).awaitingReview).toBeGreaterThan(0)
+
+		await manager.setReview(manager.registry.getByName('apply_coupon')!.id, 'approved')
+
+		expect(manager.exposed(window.location.href).map((c) => c.name)).toContain('apply_coupon')
+	})
+
+	it('never gates a declared capability behind review', async () => {
+		const { manager } = makeManager()
+		await manager.refresh(window.location.href)
+
+		// Developer-defined, and consequential — but somebody wrote it on purpose.
+		await manager.registerTool({
+			name: 'refund_order',
+			description: 'Refund an order',
+			inputSchema: { type: 'object', properties: { orderId: { type: 'string' } } },
+			risk: 'consequential',
+			execute: () => 'refunded',
+		})
+
+		expect(manager.exposed(window.location.href).map((c) => c.name)).toContain('refund_order')
+	})
+
+	it('lets an inferred read-only capability through without review', async () => {
+		const { manager } = makeManager()
+		await manager.refresh(window.location.href)
+
+		manager.registry.register({
+			name: 'search_products',
+			description: "Search products via the application's own endpoint",
+			inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+			source: 'api',
+			executionType: 'api',
+			risk: 'read',
+			confidence: 0.8,
+			execute: async () => ({ content: 'results' }),
+		})
+
+		// Worst case for a read is a wasted step, so it is not worth a human gate.
+		expect(manager.exposed(window.location.href).map((c) => c.name)).toContain('search_products')
+	})
+
+	it('reports dom_fallback rather than resolving to a capability awaiting review', async () => {
+		const { manager } = makeManager()
+		await manager.refresh(window.location.href)
+
+		const resolution = manager.resolve('apply_coupon', window.location.href)
+
+		expect(resolution.kind).toBe('dom_fallback')
+		if (resolution.kind === 'dom_fallback') {
+			expect(resolution.reason).toMatch(/awaiting review/i)
+		}
 	})
 
 	it('is inert when disabled, leaving pure DOM automation behind', async () => {

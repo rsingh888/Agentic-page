@@ -214,4 +214,146 @@ describe('RemoteMCPAdapter', () => {
 
 		expect(tools.map((tool) => tool.name)).toEqual(['first', 'second'])
 	})
+
+	it('re-runs the handshake when the session expires, not just the failed call', async () => {
+		const methods: string[] = []
+		let sessionsIssued = 0
+		let expired = false
+
+		globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(init.body as string) : {}
+			const sentSession = (init?.headers as Record<string, string>)?.['Mcp-Session-Id']
+			if (body.id === undefined) {
+				methods.push(body.method)
+				return new Response(null, { status: 202 })
+			}
+			methods.push(body.method)
+
+			if (body.method === 'initialize') {
+				sessionsIssued++
+				return new Response(
+					JSON.stringify({
+						jsonrpc: '2.0',
+						id: body.id,
+						result: { protocolVersion: '2025-06-18', capabilities: {} },
+					}),
+					{
+						headers: {
+							'Content-Type': 'application/json',
+							'Mcp-Session-Id': `session-${sessionsIssued}`,
+						},
+					}
+				)
+			}
+
+			// Expire the first session exactly once, on the first tools/call.
+			if (!expired && sentSession === 'session-1') {
+				expired = true
+				return new Response(null, { status: 404 })
+			}
+
+			return new Response(
+				JSON.stringify({
+					jsonrpc: '2.0',
+					id: body.id,
+					result: { content: [{ type: 'text', text: 'ok' }] },
+				}),
+				{ headers: { 'Content-Type': 'application/json' } }
+			)
+		}) as unknown as typeof fetch
+
+		const adapter = new RemoteMCPAdapter({ name: 's', url: 'https://mcp.example/mcp' })
+		const result = await adapter.callTool('check_inventory', { sku: 'A' })
+
+		expect(result.content).toBe('ok')
+		// Two full handshakes: the original, and a real one after the 404. Retrying
+		// the bare tools/call would leave the server with no session for this client.
+		expect(sessionsIssued).toBe(2)
+		expect(methods.filter((method) => method === 'initialize')).toHaveLength(2)
+		expect(methods.filter((method) => method === 'notifications/initialized')).toHaveLength(2)
+	})
+
+	it('gives up rather than looping when a 404 survives the re-handshake', async () => {
+		let posts = 0
+		globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(init.body as string) : {}
+			posts++
+			if (body.id === undefined) return new Response(null, { status: 202 })
+
+			if (body.method === 'initialize') {
+				return new Response(
+					JSON.stringify({
+						jsonrpc: '2.0',
+						id: body.id,
+						result: { protocolVersion: '2025-06-18', capabilities: {} },
+					}),
+					{
+						headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'always-stale' },
+					}
+				)
+			}
+
+			return new Response(null, { status: 404 })
+		}) as unknown as typeof fetch
+
+		const adapter = new RemoteMCPAdapter({ name: 's', url: 'https://mcp.example/mcp' })
+
+		await expect(adapter.callTool('check_inventory', {})).rejects.toThrow(/404/)
+		// Bounded: one retry, not an unbounded recursion.
+		expect(posts).toBeLessThan(10)
+	})
+
+	it('stops paginating when a server repeats its cursor', async () => {
+		let pages = 0
+		globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(init.body as string) : {}
+			if (body.id === undefined) return new Response(null, { status: 202 })
+
+			let result: unknown
+			if (body.method === 'initialize') {
+				result = { protocolVersion: '2025-06-18', capabilities: {} }
+			} else {
+				pages++
+				result = { tools: [{ name: `tool_${pages}` }], nextCursor: 'same-cursor-forever' }
+			}
+
+			return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+				headers: { 'Content-Type': 'application/json' },
+			})
+		}) as unknown as typeof fetch
+
+		const adapter = new RemoteMCPAdapter({ name: 's', url: 'https://mcp.example/mcp' })
+		const tools = await adapter.listTools()
+
+		expect(tools.map((tool) => tool.name)).toEqual(['tool_1', 'tool_2'])
+		expect(pages).toBe(2)
+	})
+
+	it('stops paginating when a server hands out endless fresh cursors', async () => {
+		let pages = 0
+		globalThis.fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+			const body = init?.body ? JSON.parse(init.body as string) : {}
+			if (body.id === undefined) return new Response(null, { status: 202 })
+
+			let result: unknown
+			if (body.method === 'initialize') {
+				result = { protocolVersion: '2025-06-18', capabilities: {} }
+			} else {
+				pages++
+				// Never repeats, and never returns any tools — the case the old
+				// `tools.length > 500` guard could never reach.
+				result = { tools: [], nextCursor: `cursor-${pages}` }
+			}
+
+			return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+				headers: { 'Content-Type': 'application/json' },
+			})
+		}) as unknown as typeof fetch
+
+		const adapter = new RemoteMCPAdapter({ name: 's', url: 'https://mcp.example/mcp' })
+		const tools = await adapter.listTools()
+
+		expect(tools).toEqual([])
+		expect(pages).toBeLessThanOrEqual(50)
+	})
 })

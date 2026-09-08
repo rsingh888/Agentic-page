@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { type ApiCallRecord, inferApiCapabilities } from './apiObserver'
+import {
+	type ApiCallRecord,
+	classifyHeader,
+	clearApiCalls,
+	getApiCalls,
+	inferApiCapabilities,
+	observeApiCalls,
+	redactHeaders,
+} from './apiObserver'
 
 function call(overrides: Partial<ApiCallRecord> = {}): ApiCallRecord {
 	return {
@@ -9,6 +17,7 @@ function call(overrides: Partial<ApiCallRecord> = {}): ApiCallRecord {
 		path: '/api/customers',
 		query: {},
 		headers: {},
+		deferredHeaders: [],
 		status: 200,
 		jsonResponse: true,
 		observedAt: Date.now(),
@@ -106,3 +115,150 @@ describe('inferApiCapabilities', () => {
 		expect(capability.headers.cookie).toBeUndefined()
 	})
 })
+
+describe('risk inference', () => {
+	it('escalates a money-moving path above what the HTTP verb implies', () => {
+		const [orders] = inferApiCapabilities([call({ method: 'POST', path: '/api/orders' })])
+		const [refund] = inferApiCapabilities([call({ method: 'POST', path: '/api/refunds' })])
+		const [checkout] = inferApiCapabilities([call({ method: 'PUT', path: '/api/checkout' })])
+
+		// POST alone would say `reversible`, which the policy engine auto-approves.
+		expect(orders.risk).toBe('consequential')
+		expect(refund.risk).toBe('consequential')
+		expect(checkout.risk).toBe('consequential')
+	})
+
+	it('leaves reads alone even on a money-moving path', () => {
+		const [capability] = inferApiCapabilities([call({ method: 'GET', path: '/api/invoices' })])
+
+		// Reading an invoice is not spending money.
+		expect(capability.risk).toBe('read')
+	})
+
+	it('does not escalate an unrelated resource that merely contains a keyword', () => {
+		const [capability] = inferApiCapabilities([call({ method: 'POST', path: '/api/reorderings' })])
+
+		expect(capability.risk).toBe('reversible')
+	})
+})
+
+describe('credential handling', () => {
+	it('carries forward the names of credential headers, never their values', () => {
+		const [capability] = inferApiCapabilities([
+			call({
+				method: 'POST',
+				path: '/api/customers',
+				headers: { 'x-csrf-token': 'csrf-123' },
+				deferredHeaders: ['authorization'],
+			}),
+		])
+
+		expect(capability.deferredHeaders).toEqual(['authorization'])
+		expect(JSON.stringify(capability)).not.toContain('Bearer')
+		expect(Object.keys(capability.headers)).toEqual(['x-csrf-token'])
+	})
+
+	it('redacts secret-looking headers for display without touching the rest', () => {
+		expect(
+			redactHeaders({
+				'content-type': 'application/json',
+				authorization: 'Bearer sk-live-abc',
+				'x-csrf-token': 'csrf-123',
+				'x-request-id': 'req-7',
+			})
+		).toEqual({
+			'content-type': 'application/json',
+			authorization: '« redacted »',
+			'x-csrf-token': '« redacted »',
+			'x-request-id': 'req-7',
+		})
+	})
+
+	it('classifies credential headers ahead of the generic x- rule', () => {
+		expect(classifyHeader('authorization')).toBe('credential')
+		expect(classifyHeader('x-api-key')).toBe('credential')
+		expect(classifyHeader('x-csrf-token')).toBe('replayable')
+		expect(classifyHeader('cookie')).toBe('forbidden')
+		expect(classifyHeader('user-agent')).toBe('ignored')
+	})
+})
+
+/*
+ * These cases compare `window.fetch` by identity to prove the patches were applied
+ * and later restored exactly, so the method is referenced rather than called.
+ */
+/* eslint-disable @typescript-eslint/unbound-method */
+describe('observeApiCalls lifecycle', () => {
+	beforeEach(() => clearApiCalls())
+
+	it('keeps observing while a second caller still holds it', () => {
+		const originalFetch = window.fetch
+
+		const stopFirst = observeApiCalls()
+		const stopSecond = observeApiCalls()
+
+		expect(window.fetch).not.toBe(originalFetch)
+
+		// The first agent disposing must not unpatch networking for the second.
+		stopFirst()
+		expect(window.fetch).not.toBe(originalFetch)
+
+		stopSecond()
+		expect(window.fetch).toBe(originalFetch)
+	})
+
+	it('hands the second caller a real disposer, not a no-op', () => {
+		const originalFetch = window.fetch
+
+		const stopFirst = observeApiCalls()
+		const stopSecond = observeApiCalls()
+
+		// Released in the other order: whoever finishes last does the unpatching.
+		stopSecond()
+		expect(window.fetch).not.toBe(originalFetch)
+
+		stopFirst()
+		expect(window.fetch).toBe(originalFetch)
+	})
+
+	it('ignores a disposer called twice rather than stranding the patches', () => {
+		const originalFetch = window.fetch
+
+		const stopFirst = observeApiCalls()
+		const stopSecond = observeApiCalls()
+
+		stopFirst()
+		stopFirst()
+		// The double release must not have consumed the second caller's refcount.
+		expect(window.fetch).not.toBe(originalFetch)
+
+		stopSecond()
+		expect(window.fetch).toBe(originalFetch)
+	})
+
+	it('records a reused XMLHttpRequest once per send, not once per send squared', () => {
+		// Stub `send` before installing, so the observer patches over a no-op and the
+		// test issues no real network traffic. `loadend` is then dispatched by hand.
+		const realSend = XMLHttpRequest.prototype.send
+		XMLHttpRequest.prototype.send = function () {}
+
+		const stop = observeApiCalls()
+
+		try {
+			const xhr = new XMLHttpRequest()
+			// Two sends on one object: before `{ once: true }`, send #1's listener was
+			// still attached during send #2, so the second completion recorded twice.
+			for (const path of ['/api/one', '/api/two']) {
+				xhr.open('GET', new URL(path, window.location.origin).href)
+				xhr.send()
+				xhr.dispatchEvent(new Event('loadend'))
+			}
+
+			expect(getApiCalls().map((call) => call.path)).toEqual(['/api/one', '/api/two'])
+		} finally {
+			stop()
+			XMLHttpRequest.prototype.send = realSend
+		}
+	})
+})
+/* eslint-enable @typescript-eslint/unbound-method */

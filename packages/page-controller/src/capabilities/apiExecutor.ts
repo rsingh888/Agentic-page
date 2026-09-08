@@ -11,7 +11,7 @@
  * different origin — §18 is explicit that API execution must respect the
  * application's auth, CSRF protection, authorization and business rules.
  */
-import type { ApiCapabilityDescriptor } from './apiObserver'
+import { type ApiCapabilityDescriptor, getLiveCredentialHeaders } from './apiObserver'
 
 export interface ApiExecutionResult {
 	success: boolean
@@ -101,6 +101,22 @@ export async function executeApiCapability(
 		}
 	}
 
+	// Credential headers are read live rather than from the descriptor: the token the
+	// app held at scan time may have been refreshed since, and storing it on the
+	// descriptor would leak it into the registry, the dashboard and the audit trail.
+	const credentials =
+		descriptor.deferredHeaders.length > 0 ? getLiveCredentialHeaders(new URL(url).origin) : {}
+
+	if (descriptor.deferredHeaders.length > 0 && Object.keys(credentials).length === 0) {
+		return {
+			success: false,
+			message:
+				`❌ ${descriptor.name} cannot run: the application authenticates this endpoint with ` +
+				`${descriptor.deferredHeaders.join(', ')}, and no live value is available. ` +
+				`Use the page's own UI for this action, or re-run it once so the header is observed again.`,
+		}
+	}
+
 	try {
 		const response = await fetch(url, {
 			method: descriptor.method,
@@ -109,6 +125,7 @@ export async function executeApiCapability(
 			headers: {
 				...(hasBody ? { 'Content-Type': 'application/json' } : {}),
 				...descriptor.headers,
+				...credentials,
 			},
 			body: hasBody && Object.keys(body).length > 0 ? JSON.stringify(body) : undefined,
 			signal,

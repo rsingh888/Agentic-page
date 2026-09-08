@@ -125,11 +125,28 @@ export interface CapabilityConfig {
 
 	/**
 	 * Require a human to approve a *generated* capability before external agents
-	 * can call it. Generated capabilities are always usable by eb-agent's own
-	 * planner; this only gates publication.
+	 * can call it. This gates publication through WebMCP only — see
+	 * {@link requireReviewBeforeUse} for the planner-facing gate.
 	 * @default true
 	 */
 	requireReviewBeforePublishing?: boolean
+
+	/**
+	 * Require a human to approve an *inferred* capability before eb-agent's own
+	 * planner may call it.
+	 *
+	 * @default true
+	 * @remarks
+	 * Read-only inferred capabilities are exempt: the worst case is a wasted step.
+	 * Everything that changes state is not, because risk here is a guess. The API
+	 * observer maps `POST` to `reversible` from the HTTP verb alone, and the policy
+	 * engine auto-approves `reversible` by default — so without this gate an observed
+	 * `POST /api/orders` becomes a tool the model can call against the user's live
+	 * session with no human ever having seen it. Declared capabilities
+	 * (`native_webmcp`, `developer_defined`, `remote_mcp`) are unaffected: somebody
+	 * wrote those on purpose.
+	 */
+	requireReviewBeforeUse?: boolean
 
 	/** Risk policy and allow/blocklists (§15). */
 	policy?: ConstructorParameters<typeof PolicyEngine>[0]
@@ -174,6 +191,7 @@ export class CapabilityManager {
 			| 'maxExposed'
 			| 'discoverApis'
 			| 'requireReviewBeforePublishing'
+			| 'requireReviewBeforeUse'
 		>
 	> &
 		CapabilityConfig
@@ -198,6 +216,7 @@ export class CapabilityManager {
 			maxExposed: config.maxExposed ?? 12,
 			discoverApis: config.discoverApis ?? false,
 			requireReviewBeforePublishing: config.requireReviewBeforePublishing ?? true,
+			requireReviewBeforeUse: config.requireReviewBeforeUse ?? true,
 			...config,
 		}
 
@@ -493,8 +512,36 @@ export class CapabilityManager {
 		return this.registry
 			.list({ page, minConfidence: this.#config.minConfidence })
 			.filter((capability) => this.review.stateOf(capability) !== 'rejected')
+			.filter((capability) => this.#callableWithoutReview(capability))
 			.map((capability) => this.review.applyEdits(capability))
 			.slice(0, this.#config.maxExposed)
+	}
+
+	/**
+	 * Whether the planner may call this capability given its review state (§24).
+	 * Inferred state-changing capabilities stay out of the toolset until a human
+	 * has approved them — see {@link CapabilityConfig.requireReviewBeforeUse}.
+	 */
+	#callableWithoutReview(capability: Capability): boolean {
+		if (!this.#config.requireReviewBeforeUse) return true
+		if (!INFERRED_SOURCES.has(capability.source)) return true
+		if (capability.risk === 'read') return true
+		return this.review.stateOf(capability) === 'approved'
+	}
+
+	/**
+	 * Inferred capabilities awaiting review, so the UI can tell the user *why* an
+	 * action the agent found is not being offered (§24). Returning them silently
+	 * would make the gate look like a discovery failure.
+	 */
+	awaitingReview(page?: string): Capability[] {
+		if (!this.#config.enabled || !this.#config.requireReviewBeforeUse) return []
+
+		return this.registry
+			.list({ page, minConfidence: this.#config.minConfidence })
+			.filter((capability) => this.review.stateOf(capability) === 'pending')
+			.filter((capability) => !this.#callableWithoutReview(capability))
+			.map((capability) => this.review.applyEdits(capability))
 	}
 
 	/**
@@ -542,10 +589,23 @@ export class CapabilityManager {
 
 	/** Ask whether a structured implementation exists before falling back to the DOM (§13). */
 	resolve(request: string, page?: string): Resolution {
-		return this.resolver.resolve(request, {
+		const resolution = this.resolver.resolve(request, {
 			page,
 			minConfidence: this.#config.minConfidence,
 		})
+
+		// The resolver reads the registry directly, so the review gate is applied here
+		// too — otherwise `resolve()` would hand back a capability `exposed()` withholds.
+		if (resolution.kind === 'capability' && !this.#callableWithoutReview(resolution.capability)) {
+			return {
+				kind: 'dom_fallback',
+				reason:
+					`"${resolution.capability.name}" was inferred from this application and is awaiting ` +
+					`review before it can be called. Use DOM automation for now.`,
+			}
+		}
+
+		return resolution
 	}
 
 	/**
@@ -593,6 +653,8 @@ export class CapabilityManager {
 		approved: number
 		pending: number
 		rejected: number
+		/** Inferred, state-changing capabilities withheld from the planner pending review. */
+		awaitingReview: number
 		remoteServers: number
 	} {
 		const bySource: Record<string, number> = {}
@@ -611,6 +673,7 @@ export class CapabilityManager {
 			approved: summary.approved,
 			pending: summary.pending,
 			rejected: summary.rejected,
+			awaitingReview: this.awaitingReview(page).length,
 			remoteServers: this.remoteServers.size,
 		}
 	}
@@ -633,6 +696,13 @@ export class CapabilityManager {
 		this.registry.clear()
 	}
 }
+
+/**
+ * Sources whose capabilities are *guessed* rather than declared. A human wrote the
+ * declared ones on purpose; these were derived from markup or observed traffic, so
+ * their name, parameters and risk are all inference.
+ */
+const INFERRED_SOURCES = new Set<Capability['source']>(['api', 'dom', 'generated'])
 
 function isZodSchema(schema: unknown): schema is z.ZodType {
 	return Boolean(schema) && typeof (schema as z.ZodType).safeParse === 'function'

@@ -11,8 +11,21 @@ describe('normalizeName', () => {
 		expect(normalizeName('!!!')).toBe('unnamed_capability')
 	})
 
-	it('respects the 30-character name budget', () => {
-		expect(normalizeName('a'.repeat(60)).length).toBeLessThanOrEqual(33)
+	it('respects the 30-character name budget and stays charset-safe', () => {
+		// The budget is 30, not 33: an ellipsis would satisfy a length-only assertion
+		// while smuggling a `.` into a name the provider requires to match [a-zA-Z0-9_-].
+		const long = normalizeName('create pull request review comment for repository')
+		expect(long.length).toBeLessThanOrEqual(30)
+		expect(long).toMatch(/^[a-z0-9_-]+$/)
+		expect(normalizeName('a'.repeat(60))).toBe('a'.repeat(30))
+	})
+
+	it('does not leave a trailing separator when clipping', () => {
+		// Clipping 'create_customer_with_billings_address' at 30 lands exactly on the
+		// separator; the name must not keep it.
+		expect(normalizeName('create customer with billings address')).toBe(
+			'create_customer_with_billings'
+		)
 	})
 })
 
