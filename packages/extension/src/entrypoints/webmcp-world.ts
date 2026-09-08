@@ -32,6 +32,27 @@ interface ModelContextLike extends EventTarget {
 const REQUEST = 'EB_AGENT_WEBMCP_REQUEST'
 const RESPONSE = 'EB_AGENT_WEBMCP_RESPONSE'
 
+/** How long to keep waiting for a late origin-trial activation. */
+const TOOLCHANGE_RETRY_MS = 500
+const TOOLCHANGE_MAX_ATTEMPTS = 10
+
+/**
+ * Target origin for our own `postMessage` traffic.
+ *
+ * @remarks
+ * `'*'` would still deliver if the document navigated between the send and the
+ * dispatch, putting tool names and model-supplied arguments into a document we
+ * did not mean to talk to. Pinning the origin makes the browser drop the message
+ * instead. Duplicated in `webmcpBridge.content.ts` rather than shared: this script
+ * runs inside the customer's page and is deliberately import-free.
+ */
+function targetOrigin(): string {
+	// A sandboxed frame has an opaque origin, where `location.origin` is the string
+	// "null" and posting to "null" throws. `'*'` is the only option there.
+	const origin = window.location.origin
+	return origin && origin !== 'null' ? origin : '*'
+}
+
 export default defineUnlistedScript(() => {
 	/** Read on every call: the origin trial can activate after this script runs. */
 	function getModelContext(): ModelContextLike | null {
@@ -43,7 +64,7 @@ export default defineUnlistedScript(() => {
 	}
 
 	function reply(id: number, payload: unknown, error?: string): void {
-		window.postMessage({ channel: RESPONSE, id, payload, error }, '*')
+		window.postMessage({ channel: RESPONSE, id, payload, error }, targetOrigin())
 	}
 
 	window.addEventListener('message', (event: MessageEvent) => {
@@ -114,12 +135,34 @@ export default defineUnlistedScript(() => {
 	})
 
 	// Tools are dynamic; tell the content script when the page's set changes.
-	const context = getModelContext()
-	if (context && typeof context.addEventListener === 'function') {
-		context.addEventListener('toolchange', () => {
-			window.postMessage({ channel: RESPONSE, id: -1, payload: { toolchange: true } }, '*')
-		})
+	//
+	// Retried rather than read once: the origin trial can activate after this script
+	// runs, and a listener attached only at injection time would miss every later
+	// change for the life of the page. On-demand `get_tools` still works either way,
+	// so this is about staying fresh, not about basic function.
+	let toolChangeAttached = false
+
+	function attachToolChange(attempt = 0): void {
+		if (toolChangeAttached) return
+
+		const current = getModelContext()
+		if (current && typeof current.addEventListener === 'function') {
+			toolChangeAttached = true
+			current.addEventListener('toolchange', () => {
+				window.postMessage(
+					{ channel: RESPONSE, id: -1, payload: { toolchange: true } },
+					targetOrigin()
+				)
+			})
+			return
+		}
+
+		if (attempt < TOOLCHANGE_MAX_ATTEMPTS) {
+			setTimeout(() => attachToolChange(attempt + 1), TOOLCHANGE_RETRY_MS)
+		}
 	}
 
-	window.postMessage({ channel: RESPONSE, id: 0, payload: { ready: true } }, '*')
+	attachToolChange()
+
+	window.postMessage({ channel: RESPONSE, id: 0, payload: { ready: true } }, targetOrigin())
 })

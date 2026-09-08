@@ -20,6 +20,18 @@ const REQUEST = 'EB_AGENT_WEBMCP_REQUEST'
 const RESPONSE = 'EB_AGENT_WEBMCP_RESPONSE'
 const TIMEOUT_MS = 5_000
 
+/**
+ * Target origin for our own `postMessage` traffic. Requests carry tool names and
+ * model-supplied arguments, so they should not survive a navigation into a
+ * different-origin document. Mirrors the helper in `webmcp-world.ts`.
+ */
+function targetOrigin(): string {
+	// A sandboxed frame has an opaque origin, where `location.origin` is the string
+	// "null" and posting to "null" throws. `'*'` is the only option there.
+	const origin = window.location.origin
+	return origin && origin !== 'null' ? origin : '*'
+}
+
 let nextId = 1
 let injected: Promise<void> | null = null
 let toolsChanged = false
@@ -82,7 +94,7 @@ async function call<T>(action: string, payload?: unknown): Promise<T> {
 		}
 
 		window.addEventListener('message', onMessage)
-		window.postMessage({ channel: REQUEST, id, action, payload }, '*')
+		window.postMessage({ channel: REQUEST, id, action, payload }, targetOrigin())
 	})
 }
 
