@@ -36,7 +36,18 @@ export default function App() {
 	const textareaRef = useRef<HTMLTextAreaElement>(null)
 	const imageFileInputRef = useRef<HTMLInputElement>(null)
 
-	const { status, history, activity, currentTask, config, execute, stop, configure } = useAgent()
+	const {
+		status,
+		history,
+		activity,
+		currentTask,
+		config,
+		pendingQuestion,
+		answerQuestion,
+		execute,
+		stop,
+		configure,
+	} = useAgent()
 
 	/** Briefly replace the task input placeholder with a message (e.g. a validation error) */
 	const flashPlaceholder = useCallback((message: string) => {
@@ -135,9 +146,20 @@ export default function App() {
 	const handleSubmit = useCallback(
 		(e?: React.SyntheticEvent) => {
 			e?.preventDefault()
+
+			// While the agent is blocked on a question, the composer answers it rather
+			// than starting a second task — starting one would abandon the paused run.
+			if (pendingQuestion) {
+				const answer = inputValue.trim()
+				if (!answer) return
+				setInputValue('')
+				answerQuestion(answer)
+				return
+			}
+
 			runTask(inputValue, pendingImage ?? undefined)
 		},
-		[inputValue, pendingImage, runTask]
+		[inputValue, pendingImage, runTask, pendingQuestion, answerQuestion]
 	)
 
 	const handleStop = useCallback(() => {
@@ -190,6 +212,10 @@ export default function App() {
 	// --- Chat view ---
 
 	const isRunning = status === 'running'
+	// A run paused on `ask_user` is still `running`, but the composer has to accept
+	// the answer — otherwise the agent waits for input the user cannot give.
+	const isAwaitingAnswer = Boolean(pendingQuestion)
+	const composerDisabled = isRunning && !isAwaitingAnswer
 	const showEmptyState = !currentTask && history.length === 0 && !isRunning
 
 	return (
@@ -248,6 +274,26 @@ export default function App() {
 
 			{/* Input */}
 			<footer className="border-t p-3 space-y-2">
+				{pendingQuestion && (
+					<div className="rounded-md border border-primary/40 bg-primary/5 px-2.5 py-2 space-y-2">
+						<p className="text-[11px] leading-relaxed">{pendingQuestion.question}</p>
+						{pendingQuestion.choices && pendingQuestion.choices.length > 0 && (
+							<div className="flex flex-wrap gap-1.5">
+								{pendingQuestion.choices.map((choice) => (
+									<Button
+										key={choice}
+										variant="secondary"
+										size="sm"
+										className="h-6 px-2 text-[11px] cursor-pointer"
+										onClick={() => answerQuestion(choice)}
+									>
+										{choice}
+									</Button>
+								))}
+							</div>
+						)}
+					</div>
+				)}
 				{pendingImage && (
 					<div className="flex items-center gap-2 rounded-md border bg-muted/30 px-2 py-1.5">
 						<img src={pendingImage} alt="" className="size-6 rounded object-cover" />
@@ -277,12 +323,12 @@ export default function App() {
 				<InputGroup className="relative rounded-lg">
 					<InputGroupTextarea
 						ref={textareaRef}
-						placeholder={placeholder}
+						placeholder={isAwaitingAnswer ? 'Type your answer…' : placeholder}
 						value={inputValue}
 						onChange={(e) => setInputValue(e.target.value)}
 						onKeyDown={handleKeyDown}
 						onPaste={handlePaste}
-						disabled={isRunning}
+						disabled={composerDisabled}
 						className="text-xs pr-12 pl-9 min-h-10"
 					/>
 					<InputGroupAddon align="inline-start" className="absolute bottom-0 left-0">
@@ -290,7 +336,7 @@ export default function App() {
 							size="icon-sm"
 							variant="ghost"
 							onClick={() => imageFileInputRef.current?.click()}
-							disabled={isRunning}
+							disabled={composerDisabled || isAwaitingAnswer}
 							className="size-7 cursor-pointer"
 							aria-label="Attach image"
 							title="Attach image"
@@ -299,7 +345,7 @@ export default function App() {
 						</InputGroupButton>
 					</InputGroupAddon>
 					<InputGroupAddon align="inline-end" className="absolute bottom-0 right-0">
-						{isRunning ? (
+						{isRunning && !isAwaitingAnswer ? (
 							<InputGroupButton
 								size="icon-sm"
 								variant="destructive"
@@ -315,7 +361,9 @@ export default function App() {
 								size="icon-sm"
 								variant="default"
 								onClick={() => handleSubmit()}
-								disabled={!inputValue.trim() && !pendingImage}
+								disabled={
+									isAwaitingAnswer ? !inputValue.trim() : !inputValue.trim() && !pendingImage
+								}
 								className="size-7 cursor-pointer"
 								aria-label="Send"
 								title="Send"
